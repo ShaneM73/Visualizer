@@ -1,31 +1,23 @@
 # How to run
-
-# Save as d:\Visulization2025\app_slider_rot_video.py
-
+#
+# Save as d:\Visulization2025\app2d.py
+#
 # From Anaconda Prompt:
-
+#
 # cd d:\Visulization2025
-# streamlit run app_slider_rot_video.py
-
-
+# streamlit run app2d.py
+#
 # In the web UI:
-
 # Adjust A (Angle+Scaling, Symmetric, Manual).
-
 # Drag the slider to show each SVD stage.
-
-# Scroll to the bottom and click Generate MP4 animation.
-
-# Once done, the video appears and you can play it directly, or grab the svd_animation.mp4 file from the folder for YouTube / LinkedIn.
-
-# If you want, we can next add a little text overlay or frame counter in the video, or export also a GIF version for embedding in slides.
+# Scroll to the bottom and click Generate GIF animation.
 
 import os
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
+from matplotlib.animation import PillowWriter
 import streamlit as st
-import base64  # for mp4 video
 
 # ---------- Core math functions ----------
 
@@ -301,9 +293,9 @@ def draw_frame(ax,
     ax.legend(loc="upper left", fontsize="small")
 
 
-# ---------- Animation generator ----------
+# ---------- Animation generator (GIF) ----------
 
-def create_animation_mp4(filename,
+def create_animation_gif(filename,
                          points,
                          corners,
                          A,
@@ -318,11 +310,11 @@ def create_animation_mp4(filename,
                          n_frames=120,
                          fps=30):
     """
-    Generate an MP4 animation following the SVD path t in [0, 3].
-    Saves to 'filename'.
+    Generate a GIF animation following the SVD path t in [0, 3].
+    Saves to 'filename', using PillowWriter (no ffmpeg needed).
     """
     fig, ax = plt.subplots(figsize=(7, 7))
-    writer = animation.FFMpegWriter(fps=fps, bitrate=1800)
+    writer = PillowWriter(fps=fps)
 
     with writer.saving(fig, filename, dpi=150):
         for i in range(n_frames):
@@ -352,13 +344,13 @@ def create_animation_mp4(filename,
     plt.close(fig)
 
 
-# ---------- Streamlit app (slider + video) ----------
+# ---------- Streamlit app (slider + GIF) ----------
 
 def main():
-    st.set_page_config(page_title="2D Linear Transformation (Rotation + Video)",
+    st.set_page_config(page_title="2D Linear Transformation (Rotation + GIF)",
                        layout="wide")
 
-    st.title("2D Linear Transformation & Eigenvectors (Rotation Slider + Video)")
+    st.title("2D Linear Transformation & Eigenvectors (Rotation Slider + GIF)")
 
     st.write(
         """
@@ -457,7 +449,7 @@ def main():
 
     points = np.vstack([random_points, corners])
 
-    # Final transform using A^T = V_rot Σ_signed U_rot^T
+    # Final transform using A^T = V_rot Σ_signed U_rot.T
     B3 = V_rot @ Sigma_signed @ U_rot.T
     points_A = points @ B3
     corners_A = corners @ B3
@@ -633,14 +625,14 @@ So we can read approximate angles from the first columns of $\tilde U$ and $\til
         "I → partial V rotation → full V → stretching by Σ̃ → partial Uᵀ → full A."
     )
 
-    # ---------- Video generation section ----------
-    st.markdown("## MP4 animation from the SVD path")
+    # ---------- GIF generation section ----------
+    st.markdown("## GIF animation from the SVD path")
 
-    if st.button("Generate MP4 animation (svd_animation.mp4)"):
-        with st.spinner("Generating MP4 animation (this may take a bit)..."):
+    if st.button("Generate GIF animation (svd_animation.gif)"):
+        with st.spinner("Generating GIF animation (this may take a bit)..."):
             try:
-                create_animation_mp4(
-                    filename="svd_animation.mp4",
+                create_animation_gif(
+                    filename="svd_animation.gif",
                     points=points,
                     corners=corners,
                     A=A,
@@ -655,24 +647,15 @@ So we can read approximate angles from the first columns of $\tilde U$ and $\til
                     n_frames=120,
                     fps=30,
                 )
-                st.success("Animation saved as svd_animation.mp4")
+                st.success("Animation saved as svd_animation.gif")
             except Exception as e:
                 st.error(f"Failed to create animation. Error: {e}")
 
-    
-    if os.path.exists("svd_animation.mp4"):
-        with open("svd_animation.mp4", "rb") as f:
-            video_bytes = f.read()
-        b64 = base64.b64encode(video_bytes).decode()
-    
-        st.markdown(
-            f"""
-            <video controls width="640">   
-                <source src="data:video/mp4;base64,{b64}" type="video/mp4">
-            </video>
-            """,
-            unsafe_allow_html=True,
-        )
+    if os.path.exists("svd_animation.gif"):
+        c1, c2, c3 = st.columns([1, 2, 1])
+        with c2:
+            st.image("svd_animation.gif")
+
 
 if __name__ == "__main__":
     main()

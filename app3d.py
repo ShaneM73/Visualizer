@@ -4,6 +4,7 @@ import streamlit as st
 import plotly.graph_objects as go
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
+from matplotlib.animation import PillowWriter
 
 
 # ---------- Core math functions ----------
@@ -332,9 +333,9 @@ def make_3d_figure(points,
     return fig
 
 
-# ---------- Matplotlib 3D animation ----------
+# ---------- Matplotlib 3D animation (GIF) ----------
 
-def create_animation_mp4_3d(filename,
+def create_animation_gif_3d(filename,
                             points,
                             cube_corners,
                             cube_edge_pairs,
@@ -346,8 +347,9 @@ def create_animation_mp4_3d(filename,
                             fps=30,
                             show_arrows=True):
     """
-    Generate an MP4 animation following the 3D SVD path t in [0, 3],
+    Generate a GIF animation following the 3D SVD path t in [0, 3],
     using the CURRENT A, U_rot, Sigma_signed, V_rot, points, cube_corners.
+    Uses PillowWriter (no external ffmpeg needed).
     """
     # Final transform
     M_final = V_rot @ Sigma_signed @ U_rot.T
@@ -360,12 +362,13 @@ def create_animation_mp4_3d(filename,
     # Higher resolution: ~1280x1280
     fig = plt.figure(figsize=(6.4, 6.4))
     ax = fig.add_subplot(111, projection="3d")
-    writer = animation.FFMpegWriter(fps=fps, bitrate=6000)
 
     evals, evecs = np.linalg.eig(A)
     real_mask = np.isclose(evals.imag, 0.0, atol=1e-8)
     evals_real = evals[real_mask].real
     evecs_real = evecs[:, real_mask].real
+
+    writer = PillowWriter(fps=fps)
 
     with writer.saving(fig, filename, dpi=200):
         for i in range(n_frames):
@@ -457,11 +460,11 @@ def format_eig_latex(ev, tol=1e-8):
 
 def main():
     st.set_page_config(
-        page_title="3D Linear Transformation (SVD Slider + Video)",
+        page_title="3D Linear Transformation (SVD Slider + GIF)",
         layout="wide"
     )
 
-    st.title("3D Linear Transformation & Eigenvectors (SVD Slider + Video)")
+    st.title("3D Linear Transformation & Eigenvectors (SVD Slider + GIF)")
 
     st.write(
         """
@@ -803,14 +806,14 @@ from the identity to $\tilde V$ and to $\tilde U^T$.
         "I → V → V+Σ̃ → V Σ̃ Uᵀ (= Aᵀ), and connect it to the axis–angle rotations above."
     )
 
-    # ---------- Video generation ----------
-    st.markdown("## MP4 animation from the 3D SVD path")
+    # ---------- GIF generation ----------
+    st.markdown("## GIF animation from the 3D SVD path")
 
-    if st.button("Generate 3D MP4 animation (svd3d_animation.mp4)"):
-        with st.spinner("Generating 3D MP4 animation (this may take a bit)..."):
+    if st.button("Generate 3D GIF animation (svd3d_animation.gif)"):
+        with st.spinner("Generating 3D GIF animation (this may take a bit)..."):
             try:
-                create_animation_mp4_3d(
-                    filename="svd3d_animation.mp4",
+                create_animation_gif_3d(
+                    filename="svd3d_animation.gif",
                     points=points,
                     cube_corners=cube_corners,
                     cube_edge_pairs=cube_edge_pairs,
@@ -822,14 +825,14 @@ from the identity to $\tilde V$ and to $\tilde U^T$.
                     fps=30,
                     show_arrows=show_arrows,
                 )
-                st.success("Animation saved as svd3d_animation.mp4")
+                st.success("Animation saved as svd3d_animation.gif")
             except Exception as e:
                 st.error(f"Failed to create animation. Error: {e}")
 
-    if os.path.exists("svd3d_animation.mp4"):
+    if os.path.exists("svd3d_animation.gif"):
         vc1, vc2, vc3 = st.columns([1, 2, 1])
         with vc2:
-            st.video("svd3d_animation.mp4")
+            st.image("svd3d_animation.gif")
 
 
 if __name__ == "__main__":
