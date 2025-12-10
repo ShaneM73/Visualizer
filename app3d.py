@@ -1,0 +1,836 @@
+import os
+import numpy as np
+import streamlit as st
+import plotly.graph_objects as go
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+
+
+# ---------- Core math functions ----------
+
+def generate_random_cluster_3d(n_points=30, mean=(0.0, 0.0, 0.0), cov=None, seed=0):
+    """
+    Generate a random 3D cluster of points from a Gaussian distribution.
+    """
+    if cov is None:
+        cov = np.array([
+            [1.0, 0.4, 0.2],
+            [0.4, 1.2, 0.3],
+            [0.2, 0.3, 0.8],
+        ])
+
+    rng = np.random.default_rng(seed)
+    pts = rng.multivariate_normal(mean, cov, size=n_points)
+    return pts  # (n_points, 3)
+
+
+def apply_linear_transform_3d(points, A):
+    """
+    Apply a 3x3 matrix A to 3D row-vectors in 'points'.
+    Row-vector convention: y = x A^T.
+    """
+    return points @ A.T
+
+
+def rotation_matrix_axis_angle(axis, angle):
+    """
+    Rodrigues' formula for 3D rotation matrix from unit axis and angle (radians).
+    """
+    axis = np.asarray(axis, dtype=float)
+    norm = np.linalg.norm(axis)
+    if norm < 1e-12 or abs(angle) < 1e-12:
+        return np.eye(3)
+    axis = axis / norm
+    x, y, z = axis
+    c = np.cos(angle)
+    s = np.sin(angle)
+    C = 1.0 - c
+    R = np.array([
+        [c + x*x*C,     x*y*C - z*s, x*z*C + y*s],
+        [y*x*C + z*s,   c + y*y*C,   y*z*C - x*s],
+        [z*x*C - y*s,   z*y*C + x*s, c + z*z*C]
+    ])
+    return R
+
+
+def axis_angle_from_rot(R):
+    """
+    Extract (axis, angle) from a 3x3 rotation matrix R with det ~ 1.
+    Returns (axis, angle) where axis is unit 3-vector, angle in radians.
+    """
+    R = np.asarray(R, dtype=float)
+    tr = np.clip(np.trace(R), -1.0, 3.0)
+    cos_theta = (tr - 1.0) / 2.0
+    cos_theta = np.clip(cos_theta, -1.0, 1.0)
+    theta = np.arccos(cos_theta)
+
+    if abs(theta) < 1e-8:
+        return np.array([0.0, 0.0, 1.0]), 0.0
+
+    rx = R[2, 1] - R[1, 2]
+    ry = R[0, 2] - R[2, 0]
+    rz = R[1, 0] - R[0, 1]
+    axis = np.array([rx, ry, rz])
+    axis_norm = np.linalg.norm(axis)
+    if axis_norm < 1e-12:
+        axis = np.array([1.0, 0.0, 0.0])
+    else:
+        axis = axis / axis_norm
+
+    return axis, theta
+
+
+def make_rotational_svd_3d(A):
+    """
+    SVD A = U Σ V^T, then adjust U, V so both have det=+1 (pure rotations),
+    possibly moving a reflection sign into Σ (signed scaling).
+    """
+    U_raw, s, Vt_raw = np.linalg.svd(A)
+    Sigma = np.diag(s)
+    V_raw = Vt_raw.T
+
+    U_rot = U_raw.copy()
+    V_rot = V_raw.copy()
+    Sigma_signed = Sigma.copy()
+
+    detU = np.linalg.det(U_rot)
+    detV = np.linalg.det(V_rot)
+    R_ref = np.diag([1.0, 1.0, -1.0])  # reflection
+
+    if detU < 0 and detV < 0:
+        U_rot = U_rot @ R_ref
+        V_rot = V_rot @ R_ref
+    elif detU < 0 and detV >= 0:
+        U_rot = U_rot @ R_ref
+        Sigma_signed = R_ref @ Sigma_signed
+    elif detU >= 0 and detV < 0:
+        V_rot = V_rot @ R_ref
+        Sigma_signed = Sigma_signed @ R_ref
+
+    return U_rot, Sigma_signed, V_rot, s, Vt_raw
+
+
+def svd_path_transform_3d(t, V_rot, Sigma_signed, U_rot):
+    """
+    3-stage SVD path:
+    0<=t<=1: rotate from I to V_rot (single axis-angle rotation)
+    1<=t<=2: scale from I to Σ̃ (after full V_rot)
+    2<=t<=3: rotate from I to U_rot^T (after full V_rot and Σ̃)
+    """
+    axis_V, theta_V = axis_angle_from_rot(V_rot)
+    axis_U, theta_U = axis_angle_from_rot(U_rot)
+
+    s1_signed = Sigma_signed[0, 0]
+    s2_signed = Sigma_signed[1, 1]
+    s3_signed = Sigma_signed[2, 2]
+
+    if t <= 1.0:
+        alpha = t
+        Rv_t = rotation_matrix_axis_angle(axis_V, alpha * theta_V)
+        M = Rv_t
+    elif t <= 2.0:
+        alpha = t - 1.0
+        Rv = rotation_matrix_axis_angle(axis_V, theta_V)
+        s1_t = 1.0 + alpha * (s1_signed - 1.0)
+        s2_t = 1.0 + alpha * (s2_signed - 1.0)
+        s3_t = 1.0 + alpha * (s3_signed - 1.0)
+        S_t = np.diag([s1_t, s2_t, s3_t])
+        M = Rv @ S_t
+    else:
+        alpha = t - 2.0
+        Rv = rotation_matrix_axis_angle(axis_V, theta_V)
+        S_final = Sigma_signed
+        Ru_t = rotation_matrix_axis_angle(axis_U, -alpha * theta_U)
+        M = Rv @ S_final @ Ru_t
+
+    return M
+
+
+# ---------- Geometry helpers ----------
+
+def build_outer_cube(points):
+    """
+    Build a cube that surrounds the given 3D points.
+    """
+    xmin, ymin, zmin = points.min(axis=0)
+    xmax, ymax, zmax = points.max(axis=0)
+
+    cx, cy, cz = (xmin + xmax) / 2, (ymin + ymax) / 2, (zmin + zmax) / 2
+    span_x, span_y, span_z = xmax - xmin, ymax - ymin, zmax - zmin
+    half_side = 0.5 * max(span_x, span_y, span_z) * 1.3 + 1e-6
+
+    corners = np.array([
+        [cx - half_side, cy - half_side, cz - half_side],  # 0
+        [cx + half_side, cy - half_side, cz - half_side],  # 1
+        [cx + half_side, cy + half_side, cz - half_side],  # 2
+        [cx - half_side, cy + half_side, cz - half_side],  # 3
+        [cx - half_side, cy - half_side, cz + half_side],  # 4
+        [cx + half_side, cy - half_side, cz + half_side],  # 5
+        [cx + half_side, cy + half_side, cz + half_side],  # 6
+        [cx - half_side, cy + half_side, cz + half_side],  # 7
+    ])
+
+    edge_pairs = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ]
+
+    return corners, edge_pairs
+
+
+def build_edge_lines(corners, edge_pairs):
+    """
+    Build x, y, z arrays for Plotly line segments for cube edges.
+    """
+    xs, ys, zs = [], [], []
+    for i, j in edge_pairs:
+        xs.extend([corners[i, 0], corners[j, 0], None])
+        ys.extend([corners[i, 1], corners[j, 1], None])
+        zs.extend([corners[i, 2], corners[j, 2], None])
+    return xs, ys, zs
+
+
+def compute_bounds_3d(points_list, margin_factor=1.1):
+    """
+    Given a list of point arrays, compute global bounds and a cubic range.
+    """
+    all_pts = np.vstack(points_list)
+    mins = all_pts.min(axis=0)
+    maxs = all_pts.max(axis=0)
+
+    center = (mins + maxs) / 2
+    spans = maxs - mins
+    half = 0.5 * spans.max() * margin_factor
+
+    x_range = [center[0] - half, center[0] + half]
+    y_range = [center[1] - half, center[1] + half]
+    z_range = [center[2] - half, center[2] + half]
+
+    return x_range, y_range, z_range, center, half
+
+
+# ---------- Plotly 3D figure ----------
+
+def make_3d_figure(points,
+                   points_T,
+                   cube_corners,
+                   cube_corners_T,
+                   cube_edge_pairs,
+                   show_arrows,
+                   A):
+    """
+    Build an interactive 3D Plotly figure.
+    """
+    fig = go.Figure()
+
+    # Original points
+    fig.add_trace(go.Scatter3d(
+        x=points[:, 0],
+        y=points[:, 1],
+        z=points[:, 2],
+        mode="markers",
+        marker=dict(size=4),
+        name="Original points",
+    ))
+
+    # Transformed points
+    fig.add_trace(go.Scatter3d(
+        x=points_T[:, 0],
+        y=points_T[:, 1],
+        z=points_T[:, 2],
+        mode="markers",
+        marker=dict(size=5, symbol="x"),
+        name="Transformed points",
+    ))
+
+    # Original cube
+    cube_edges = build_edge_lines(cube_corners, cube_edge_pairs)
+    fig.add_trace(go.Scatter3d(
+        x=cube_edges[0],
+        y=cube_edges[1],
+        z=cube_edges[2],
+        mode="lines",
+        line=dict(width=2),
+        name="Original cube",
+    ))
+
+    # Transformed cube
+    cube_edges_T = build_edge_lines(cube_corners_T, cube_edge_pairs)
+    fig.add_trace(go.Scatter3d(
+        x=cube_edges_T[0],
+        y=cube_edges_T[1],
+        z=cube_edges_T[2],
+        mode="lines",
+        line=dict(width=2),
+        name="Transformed cube",
+    ))
+
+    # Displacement lines
+    if show_arrows:
+        xs, ys, zs = [], [], []
+        for p, q in zip(points, points_T):
+            xs.extend([p[0], q[0], None])
+            ys.extend([p[1], q[1], None])
+            zs.extend([p[2], q[2], None])
+
+        fig.add_trace(go.Scatter3d(
+            x=xs,
+            y=ys,
+            z=zs,
+            mode="lines",
+            line=dict(width=1),
+            name="Point displacements",
+            opacity=0.4,
+        ))
+
+    # Bounds
+    pts_for_bounds = np.vstack([points, points_T, cube_corners, cube_corners_T])
+    x_range, y_range, z_range, center, half = compute_bounds_3d([pts_for_bounds])
+
+    # Eigenvectors: only for real eigenvalues
+    evals, evecs = np.linalg.eig(A)
+    real_mask = np.isclose(evals.imag, 0.0, atol=1e-8)
+    evals_real = evals[real_mask].real
+    evecs_real = evecs[:, real_mask].real
+
+    if evals_real.size > 0:
+        max_abs_lambda = np.max(np.abs(evals_real)) or 1.0
+        base_scale = 0.7 * half / max_abs_lambda
+        for i, lam in enumerate(evals_real):
+            v = evecs_real[:, i]
+            v = v / np.linalg.norm(v)
+            length = base_scale * abs(lam)
+            end = length * v
+            fig.add_trace(go.Scatter3d(
+                x=[0, end[0]],
+                y=[0, end[1]],
+                z=[0, end[2]],
+                mode="lines+markers",
+                marker=dict(size=3),
+                line=dict(width=4),
+                name=f"eigenvector (λ={lam:.2f})",
+            ))
+
+    fig.update_layout(
+        scene=dict(
+            xaxis=dict(range=x_range, title="x"),
+            yaxis=dict(range=y_range, title="y"),
+            zaxis=dict(range=z_range, title="z"),
+            aspectmode="cube",
+        ),
+        scene_camera=dict(
+            eye=dict(x=1.6, y=1.6, z=1.2),
+            up=dict(x=0, y=0, z=1),
+        ),
+        margin=dict(l=0, r=0, t=40, b=0),
+        legend=dict(x=0.02, y=0.98),
+        title="3D Linear Transformation: points, cube, eigenvectors",
+        height=1000,
+    )
+
+    return fig
+
+
+# ---------- Matplotlib 3D animation ----------
+
+def create_animation_mp4_3d(filename,
+                            points,
+                            cube_corners,
+                            cube_edge_pairs,
+                            A,
+                            U_rot,
+                            Sigma_signed,
+                            V_rot,
+                            n_frames=150,
+                            fps=30,
+                            show_arrows=True):
+    """
+    Generate an MP4 animation following the 3D SVD path t in [0, 3],
+    using the CURRENT A, U_rot, Sigma_signed, V_rot, points, cube_corners.
+    """
+    # Final transform
+    M_final = V_rot @ Sigma_signed @ U_rot.T
+    points_final = points @ M_final
+    cube_final = cube_corners @ M_final
+
+    all_pts = np.vstack([points, points_final, cube_corners, cube_final])
+    x_range, y_range, z_range, center, half = compute_bounds_3d([all_pts])
+
+    # Higher resolution: ~1280x1280
+    fig = plt.figure(figsize=(6.4, 6.4))
+    ax = fig.add_subplot(111, projection="3d")
+    writer = animation.FFMpegWriter(fps=fps, bitrate=6000)
+
+    evals, evecs = np.linalg.eig(A)
+    real_mask = np.isclose(evals.imag, 0.0, atol=1e-8)
+    evals_real = evals[real_mask].real
+    evecs_real = evecs[:, real_mask].real
+
+    with writer.saving(fig, filename, dpi=200):
+        for i in range(n_frames):
+            t = 3.0 * i / (n_frames - 1)
+            M = svd_path_transform_3d(t, V_rot, Sigma_signed, U_rot)
+            pts_M = points @ M
+            cube_M = cube_corners @ M
+
+            ax.cla()
+
+            ax.scatter(points[:, 0], points[:, 1], points[:, 2],
+                       s=8, alpha=0.9, label="Original points")
+
+            ax.scatter(pts_M[:, 0], pts_M[:, 1], pts_M[:, 2],
+                       s=12, marker="x", alpha=0.9, label="Transformed points")
+
+            # original cube
+            for (i1, i2) in cube_edge_pairs:
+                ax.plot([cube_corners[i1, 0], cube_corners[i2, 0]],
+                        [cube_corners[i1, 1], cube_corners[i2, 1]],
+                        [cube_corners[i1, 2], cube_corners[i2, 2]],
+                        "k-", linewidth=1.5)
+
+            # transformed cube
+            for (i1, i2) in cube_edge_pairs:
+                ax.plot([cube_M[i1, 0], cube_M[i2, 0]],
+                        [cube_M[i1, 1], cube_M[i2, 1]],
+                        [cube_M[i1, 2], cube_M[i2, 2]],
+                        "r-", linewidth=1.5)
+
+            if show_arrows:
+                for p, q in zip(points, pts_M):
+                    ax.plot([p[0], q[0]],
+                            [p[1], q[1]],
+                            [p[2], q[2]],
+                            color="gray", linewidth=0.8, alpha=0.4)
+
+            # Eigenvectors only at final frame, only for real eigenvalues
+            if evals_real.size > 0 and i == n_frames - 1:
+                max_abs_lambda = np.max(np.abs(evals_real)) or 1.0
+                base_scale = 0.7 * half / max_abs_lambda
+                for lam, v in zip(evals_real, evecs_real.T):
+                    v = v / np.linalg.norm(v)
+                    length = base_scale * abs(lam)
+                    end = length * v
+                    ax.plot([0, end[0]],
+                            [0, end[1]],
+                            [0, end[2]],
+                            linewidth=2.5,
+                            color="green")
+                    ax.scatter(end[0], end[1], end[2], s=15, color="green")
+
+            ax.set_xlim(x_range)
+            ax.set_ylim(y_range)
+            ax.set_zlim(z_range)
+            ax.set_box_aspect((1, 1, 1))
+
+            ax.view_init(elev=30, azim=45)
+
+            ax.set_xlabel("x")
+            ax.set_ylabel("y")
+            ax.set_zlabel("z")
+
+            ax.set_title(f"3D SVD path: t = {t:.2f}")
+            ax.legend(loc="upper left")
+
+            writer.grab_frame()
+
+    plt.close(fig)
+
+
+# ---------- Helper to format eigenvalues ----------
+
+def format_eig_latex(ev, tol=1e-8):
+    """
+    Format a complex eigenvalue for LaTeX.
+    If imag part is small, return only real part.
+    Else return a ± b i form.
+    """
+    re = float(ev.real)
+    im = float(ev.imag)
+    if abs(im) < tol:
+        return f"{re:.3f}"
+    sign = "+" if im >= 0 else "-"
+    return f"{re:.3f} {sign} {abs(im):.3f}i"
+
+
+# ---------- Streamlit app ----------
+
+def main():
+    st.set_page_config(
+        page_title="3D Linear Transformation (SVD Slider + Video)",
+        layout="wide"
+    )
+
+    st.title("3D Linear Transformation & Eigenvectors (SVD Slider + Video)")
+
+    st.write(
+        """
+        This app shows how a **3×3 matrix** transforms a random cluster of **30 points** in 3D,
+        plus an outer reference cube, using a **rotation–stretch–rotation** SVD path.
+        """
+    )
+
+    # Sidebar: random seed
+    st.sidebar.header("Random points")
+    seed = st.sidebar.slider("Random seed", 0, 100, 0, 1)
+
+    st.sidebar.markdown("---")
+    st.sidebar.header("Transformation matrix A")
+
+    mode = st.sidebar.radio(
+        "Define A by:",
+        ["Diagonal scaling", "XYZ rotation + scaling", "Symmetric 3×3", "Manual 3×3"],
+    )
+
+    if mode == "Diagonal scaling":
+        sx = st.sidebar.slider("Scale in x", 0.1, 3.0, 1.5, 0.1)
+        sy = st.sidebar.slider("Scale in y", 0.1, 3.0, 1.0, 0.1)
+        sz = st.sidebar.slider("Scale in z", 0.1, 3.0, 0.7, 0.1)
+        A = np.diag([sx, sy, sz])
+
+    elif mode == "XYZ rotation + scaling":
+        st.sidebar.write("Rotation angles (degrees):")
+        theta_x_deg = st.sidebar.slider("Rotate about x-axis", -180, 180, 20)
+        theta_y_deg = st.sidebar.slider("Rotate about y-axis", -180, 180, 30)
+        theta_z_deg = st.sidebar.slider("Rotate about z-axis", -180, 180, 40)
+
+        st.sidebar.write("Scaling along axes:")
+        sx = st.sidebar.slider("Scale in x", 0.1, 3.0, 1.5, 0.1)
+        sy = st.sidebar.slider("Scale in y", 0.1, 3.0, 1.0, 0.1)
+        sz = st.sidebar.slider("Scale in z", 0.1, 3.0, 0.7, 0.1)
+
+        tx = np.deg2rad(theta_x_deg)
+        ty = np.deg2rad(theta_y_deg)
+        tz = np.deg2rad(theta_z_deg)
+
+        cx, sx_sin = np.cos(tx), np.sin(tx)
+        cy, sy_sin = np.cos(ty), np.sin(ty)
+        cz, sz_sin = np.cos(tz), np.sin(tz)
+
+        Rx = np.array([
+            [1.0,    0.0,     0.0],
+            [0.0,    cx,   -sx_sin],
+            [0.0,  sx_sin,    cx],
+        ])
+        Ry = np.array([
+            [cy,      0.0,     sy_sin],
+            [0.0,     1.0,     0.0],
+            [-sy_sin, 0.0,     cy],
+        ])
+        Rz = np.array([
+            [cz, -sz_sin, 0.0],
+            [sz_sin,  cz, 0.0],
+            [0.0,    0.0, 1.0],
+        ])
+
+        R = Rz @ Ry @ Rx
+        S = np.diag([sx, sy, sz])
+        A = R @ S
+
+    elif mode == "Symmetric 3×3":
+        st.sidebar.write("Enter entries; off-diagonals are tied (a_ij = a_ji):")
+
+        # First row: a11, a12, a13
+        row1 = st.sidebar.columns(3)
+        with row1[0]:
+            a11 = st.number_input("a11", value=1.0, step=0.1, key="sym_a11")
+        with row1[1]:
+            a12 = st.number_input("a12", value=0.2, step=0.1, key="sym_a12")
+        with row1[2]:
+            a13 = st.number_input("a13", value=0.0, step=0.1, key="sym_a13")
+
+        # Second row: a21 (display only), a22, a23
+        row2 = st.sidebar.columns(3)
+        with row2[0]:
+            st.markdown(f"a21 = {a12:.3f}")
+        with row2[1]:
+            a22 = st.number_input("a22", value=1.0, step=0.1, key="sym_a22")
+        with row2[2]:
+            a23 = st.number_input("a23", value=0.1, step=0.1, key="sym_a23")
+
+        # Third row: a31 (display only), a32 (display only), a33
+        row3 = st.sidebar.columns(3)
+        with row3[0]:
+            st.markdown(f"a31 = {a13:.3f}")
+        with row3[1]:
+            st.markdown(f"a32 = {a23:.3f}")
+        with row3[2]:
+            a33 = st.number_input("a33", value=1.0, step=0.1, key="sym_a33")
+
+        A = np.array([
+            [a11, a12, a13],
+            [a12, a22, a23],
+            [a13, a23, a33],
+        ])
+
+    else:  # Manual 3×3
+        st.sidebar.write("Enter the entries of the 3×3 matrix A:")
+        c1, c2, c3 = st.sidebar.columns(3)
+        with c1:
+            a11 = st.number_input("a11", value=1.0, step=0.1, key="a11")
+            a21 = st.number_input("a21", value=0.0, step=0.1, key="a21")
+            a31 = st.number_input("a31", value=0.0, step=0.1, key="a31")
+        with c2:
+            a12 = st.number_input("a12", value=0.0, step=0.1, key="a12")
+            a22 = st.number_input("a22", value=1.0, step=0.1, key="a22")
+            a32 = st.number_input("a32", value=0.0, step=0.1, key="a32")
+        with c3:
+            a13 = st.number_input("a13", value=0.0, step=0.1, key="a13")
+            a23 = st.number_input("a23", value=0.0, step=0.1, key="a23")
+            a33 = st.number_input("a33", value=1.0, step=0.1, key="a33")
+
+        A = np.array([
+            [a11, a12, a13],
+            [a21, a22, a23],
+            [a31, a32, a33],
+        ])
+
+    show_arrows = st.sidebar.checkbox(
+        "Show arrows from original to transformed points",
+        value=True,
+    )
+
+    # Rotational SVD for CURRENT A
+    U_rot, Sigma_signed, V_rot, s, Vt_raw = make_rotational_svd_3d(A)
+
+    # Axis–angle for V_rot and U_rot
+    axis_V, theta_V = axis_angle_from_rot(V_rot)
+    axis_U, theta_U = axis_angle_from_rot(U_rot)
+    theta_V_deg = float(np.rad2deg(theta_V))
+    theta_U_deg = float(np.rad2deg(theta_U))
+
+    # Random 3D data + cube
+    random_points = generate_random_cluster_3d(n_points=30, seed=seed)
+    cube_corners, cube_edge_pairs = build_outer_cube(random_points)
+    points = random_points
+
+    # Final transform
+    M_final = V_rot @ Sigma_signed @ U_rot.T
+    points_final = points @ M_final
+    cube_final = cube_corners @ M_final
+
+    all_pts = np.vstack([points, points_final, cube_corners, cube_final])
+    x_range, y_range, z_range, center, half = compute_bounds_3d([all_pts])
+
+    # Slider
+    st.sidebar.markdown("---")
+    t = st.sidebar.slider(
+        "SVD path (0 = I, 1 = V, 2 = V+Σ̃, 3 = full A via Uᵀ)",
+        min_value=0.0,
+        max_value=3.0,
+        value=3.0,
+        step=0.01,
+    )
+
+    M = svd_path_transform_3d(t, V_rot, Sigma_signed, U_rot)
+    points_t = points @ M
+    cube_t = cube_corners @ M
+
+    # Show A
+    st.subheader("Transformation matrix A")
+    st.latex(
+        r"""
+        A =
+        \begin{bmatrix}
+        %.3f & %.3f & %.3f \\
+        %.3f & %.3f & %.3f \\
+        %.3f & %.3f & %.3f
+        \end{bmatrix}
+        """
+        % (
+            A[0, 0], A[0, 1], A[0, 2],
+            A[1, 0], A[1, 1], A[1, 2],
+            A[2, 0], A[2, 1], A[2, 2],
+        )
+    )
+
+    # Eigenvalues
+    evals, evecs = np.linalg.eig(A)
+    lam1 = format_eig_latex(evals[0])
+    lam2 = format_eig_latex(evals[1])
+    lam3 = format_eig_latex(evals[2])
+
+    st.subheader("Eigenvalues of A")
+    st.latex(
+        rf"""
+        \lambda_1 = {lam1},\quad
+        \lambda_2 = {lam2},\quad
+        \lambda_3 = {lam3}
+        """
+    )
+
+    real_mask = np.isclose(evals.imag, 0.0, atol=1e-8)
+    n_real = real_mask.sum()
+    if n_real > 0:
+        st.write(
+            f"We draw eigenvectors in 3D for the {n_real} eigenvalue(s) "
+            "whose imaginary part is essentially zero. "
+            "Eigenvectors corresponding to complex eigenvalues are not drawn."
+        )
+    else:
+        st.write(
+            "All three eigenvalues have nonzero imaginary parts. "
+            "Their eigenvectors live in complex 3D space, so we do not draw any eigenvectors in the 3D diagram."
+        )
+
+    # Layout
+    col1, col2 = st.columns([4, 1])
+
+    with col1:
+        st.subheader("3D Visualization (drag to rotate)")
+        fig_3d = make_3d_figure(
+            points=points,
+            points_T=points_t,
+            cube_corners=cube_corners,
+            cube_corners_T=cube_t,
+            cube_edge_pairs=cube_edge_pairs,
+            show_arrows=show_arrows,
+            A=A,
+        )
+        st.plotly_chart(fig_3d, width="stretch")
+
+    with col2:
+        st.subheader("Rotation + stretching view (3D rotational SVD)")
+        st.markdown(
+            r"""
+We build a rotation-friendly SVD:
+
+$$
+A = \tilde U \,\tilde\Sigma\, \tilde V^T,
+$$
+
+where:
+- $\tilde U$ and $\tilde V$ are proper rotations (determinant $+1$),
+- $\tilde\Sigma$ is diagonal and may carry signs (a signed scaling).
+
+---
+
+**Axis–angle explanation.**  
+Any $3\times 3$ rotation matrix $R$ can be written as a rotation by an angle $\theta$
+around some unit axis $\mathbf u$:
+
+$$
+R = I \cos\theta + (1-\cos\theta)\,\mathbf u \mathbf u^T + \sin\theta\,[\mathbf u]_\times,
+$$
+
+where $[\mathbf u]_\times$ is the skew-symmetric matrix built from $\mathbf u$.
+We use this axis–angle form (Rodrigues’ formula) to interpolate smoothly
+from the identity to $\tilde V$ and to $\tilde U^T$.
+"""
+        )
+
+        # V^T
+        Vt_disp = V_rot.T
+        st.latex(
+            r"""
+            \tilde V^T \approx
+            \begin{bmatrix}
+            %.3f & %.3f & %.3f \\
+            %.3f & %.3f & %.3f \\
+            %.3f & %.3f & %.3f
+            \end{bmatrix}
+            """
+            % (
+                Vt_disp[0, 0], Vt_disp[0, 1], Vt_disp[0, 2],
+                Vt_disp[1, 0], Vt_disp[1, 1], Vt_disp[1, 2],
+                Vt_disp[2, 0], Vt_disp[2, 1], Vt_disp[2, 2],
+            )
+        )
+        st.latex(
+            r"""
+            \mathbf u_V \approx
+            \begin{bmatrix}
+            %.3f \\ %.3f \\ %.3f
+            \end{bmatrix}
+            """
+            % (axis_V[0], axis_V[1], axis_V[2])
+        )
+        st.latex(
+            r"""
+            \theta_V \approx %.1f^\circ
+            """
+            % theta_V_deg
+        )
+
+        # Sigma
+        st.latex(
+            r"""
+            \tilde\Sigma \approx
+            \begin{bmatrix}
+            %.3f & 0 & 0 \\
+            0 & %.3f & 0 \\
+            0 & 0 & %.3f
+            \end{bmatrix}
+            """
+            % (Sigma_signed[0, 0], Sigma_signed[1, 1], Sigma_signed[2, 2])
+        )
+
+        # U
+        st.latex(
+            r"""
+            \tilde U \approx
+            \begin{bmatrix}
+            %.3f & %.3f & %.3f \\
+            %.3f & %.3f & %.3f \\
+            %.3f & %.3f & %.3f
+            \end{bmatrix}
+            """
+            % (
+                U_rot[0, 0], U_rot[0, 1], U_rot[0, 2],
+                U_rot[1, 0], U_rot[1, 1], U_rot[1, 2],
+                U_rot[2, 0], U_rot[2, 1], U_rot[2, 2],
+            )
+        )
+        st.latex(
+            r"""
+            \mathbf u_U \approx
+            \begin{bmatrix}
+            %.3f \\ %.3f \\ %.3f
+            \end{bmatrix}
+            """
+            % (axis_U[0], axis_U[1], axis_U[2])
+        )
+        st.latex(
+            r"""
+            \theta_U \approx %.1f^\circ
+            """
+            % theta_U_deg
+        )
+
+    st.markdown("---")
+    st.caption(
+        "Drag the slider slowly while you explain: "
+        "I → V → V+Σ̃ → V Σ̃ Uᵀ (= Aᵀ), and connect it to the axis–angle rotations above."
+    )
+
+    # ---------- Video generation ----------
+    st.markdown("## MP4 animation from the 3D SVD path")
+
+    if st.button("Generate 3D MP4 animation (svd3d_animation.mp4)"):
+        with st.spinner("Generating 3D MP4 animation (this may take a bit)..."):
+            try:
+                create_animation_mp4_3d(
+                    filename="svd3d_animation.mp4",
+                    points=points,
+                    cube_corners=cube_corners,
+                    cube_edge_pairs=cube_edge_pairs,
+                    A=A,
+                    U_rot=U_rot,
+                    Sigma_signed=Sigma_signed,
+                    V_rot=V_rot,
+                    n_frames=150,
+                    fps=30,
+                    show_arrows=show_arrows,
+                )
+                st.success("Animation saved as svd3d_animation.mp4")
+            except Exception as e:
+                st.error(f"Failed to create animation. Error: {e}")
+
+    if os.path.exists("svd3d_animation.mp4"):
+        vc1, vc2, vc3 = st.columns([1, 2, 1])
+        with vc2:
+            st.video("svd3d_animation.mp4")
+
+
+if __name__ == "__main__":
+    main()
